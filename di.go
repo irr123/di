@@ -3,13 +3,18 @@ package di
 import (
 	"errors"
 	"fmt"
+	"reflect"
 )
 
 type (
 	Container struct {
-		entities map[string]entity
+		entities map[entityKey]entity
+		inflight map[entityKey]struct{}
 		cleanup  []cleanup
-		errs     []error
+	}
+	entityKey struct {
+		name string
+		typ  reflect.Type
 	}
 	entity interface {
 		setup() (cleanup, error)
@@ -19,19 +24,20 @@ type (
 
 func New() *Container {
 	return &Container{
-		entities: make(map[string]entity),
-		errs:     make([]error, 0),
+		entities: make(map[entityKey]entity),
+		inflight: make(map[entityKey]struct{}),
 		cleanup:  make([]cleanup, 0),
 	}
 }
 
 // Cleanup will deinitialize entities in opposite order as it was setuped.
 func (c *Container) Cleanup() error {
+	errs := make([]error, 0, len(c.cleanup))
 	for i := len(c.cleanup) - 1; i >= 0; i-- {
-		c.errs = append(c.errs, c.cleanup[i]())
+		errs = append(errs, c.cleanup[i]())
 	}
 
-	return errors.Join(c.errs...)
+	return errors.Join(errs...)
 }
 
 type entityImpl[T any] struct {
@@ -43,15 +49,13 @@ type entityImpl[T any] struct {
 }
 
 func (e *entityImpl[T]) setup() (cleanup, error) {
-	cleanup := func() error { return nil }
-
 	if e.setupFn == nil {
-		return cleanup, nil
+		return nil, nil
 	}
 
 	val, err := e.setupFn()
 	if err != nil {
-		return cleanup, err
+		return nil, err
 	}
 
 	e.val = val
@@ -60,22 +64,21 @@ func (e *entityImpl[T]) setup() (cleanup, error) {
 		e.setupFn = nil
 	}
 
-	if e.cleanupFn != nil {
-		cleanup = func() error { return e.cleanupFn(val) }
+	if cleanupFn := e.cleanupFn; cleanupFn != nil {
+		return func() error { return cleanupFn(val) }, nil
 	}
 
-	return cleanup, nil
+	return nil, nil
 }
 
 func empty[T any]() (t T) { return }
 
-func genName[T any](name string) string {
-	entityName := fmt.Sprintf("%T", empty[T]())
-	if entityName == "<nil>" {
-		entityName = fmt.Sprintf("%T", new(T))
-	}
+func keyFor[T any](name string) entityKey {
+	return entityKey{name: name, typ: reflect.TypeFor[T]()}
+}
 
-	return fmt.Sprintf("%s<%s>", name, entityName)
+func (k entityKey) String() string {
+	return fmt.Sprintf("%s<%s>", k.name, k.typ)
 }
 
 // Set entity into container
@@ -85,8 +88,8 @@ func Set[T any](c *Container, opts ...func(*entityImpl[T])) {
 
 // SetNamed entity to manually resolve collisions
 func SetNamed[T any](c *Container, name string, opts ...func(*entityImpl[T])) {
-	entityName := genName[*entityImpl[T]](name)
-	entity, ok := c.entities[entityName].(*entityImpl[T])
+	key := keyFor[T](name)
+	entity, ok := c.entities[key].(*entityImpl[T])
 	if !ok {
 		entity = new(entityImpl[T])
 	}
@@ -95,7 +98,7 @@ func SetNamed[T any](c *Container, name string, opts ...func(*entityImpl[T])) {
 		opt(entity)
 	}
 
-	c.entities[entityName] = entity
+	c.entities[key] = entity
 }
 
 // Get entity from container
@@ -105,22 +108,26 @@ func Get[T any](c *Container) T {
 
 // GetNamed enntity to manually resolve collisions
 func GetNamed[T any](c *Container, name string) T {
-	entityName := genName[*entityImpl[T]](name)
-	entity, ok := c.entities[entityName]
+	key := keyFor[T](name)
+	entity, ok := c.entities[key]
 	if !ok {
-		err := fmt.Errorf("dependency not found: %s", entityName)
-		c.errs = append(c.errs, err)
-		panic(err.Error())
+		panic(fmt.Errorf("dependency not found: %s", key))
 	}
+
+	if _, ok := c.inflight[key]; ok {
+		panic(fmt.Errorf("cyclic dependency: %s", key))
+	}
+	c.inflight[key] = struct{}{}
+	defer delete(c.inflight, key)
 
 	cleanup, err := entity.setup()
 	if err != nil {
-		err := fmt.Errorf("setup dependency %s: %w", entity, err)
-		c.errs = append(c.errs, err)
-		panic(err.Error())
+		panic(fmt.Errorf("setup dependency %s: %w", key, err))
 	}
 
-	c.cleanup = append(c.cleanup, cleanup)
+	if cleanup != nil {
+		c.cleanup = append(c.cleanup, cleanup)
+	}
 
 	return entity.(*entityImpl[T]).val
 }
@@ -146,7 +153,15 @@ func OptMiddleware[T any](f func(T) (T, error)) func(*entityImpl[T]) {
 				return empty[T](), err
 			}
 
-			return f(val)
+			result, err := f(val)
+			if err != nil {
+				if s.cleanupFn != nil {
+					err = errors.Join(err, s.cleanupFn(val))
+				}
+				return empty[T](), err
+			}
+
+			return result, nil
 		}
 	}
 }
